@@ -28,6 +28,16 @@ fn reject_lossy_and_ambiguous_inputs() {
     }
     for raw in [
         r#"{"commitLog":[}"#,
+        r#"{"commitLog":[],}"#,
+        r#"{"commitLog":[1,]}"#,
+        r#"{"commitLog":[1 2]}"#,
+        r#"{"commitLog":[] "extra":1}"#,
+        r#"{"commitLog":[],"n":01}"#,
+        r#"{"commitLog":[],"n":1e}"#,
+        r#"{"commitLog":[],"n":1e500}"#,
+        r#"{"commitLog":[],"n":false0}"#,
+        r#"{"commitLog":[],"n" 2}"#,
+        r#"{"commitLog":[],"n":{123:1}}"#,
         r#"{"commitLog":[]}false"#,
         r#"{"commitLog":[],"x":"\ud800"}"#,
         r#"{"initialState":null,"commitLog":[]}"#,
@@ -309,4 +319,38 @@ fn merge_arrays_match_the_record_reader() {
         assert!(point.skipped.is_empty());
         assert_eq!(point.state, json!({"a":expected}));
     }
+}
+
+#[test]
+fn writer_depends_only_on_visible_changes() {
+    for mask in ["p", "p\u{1f}x"] {
+        for hidden in [1, 2] {
+            let trace = log(json!([
+                set("seed","p",json!({"p":{"x":1}})),
+                {"runtimeStageId":"hide","trace":[{"path":"p","verb":"set"}],
+                    "overwrite":{"p":{"x":hidden}},"redactedPaths":[mask]},
+                {"runtimeStageId":"repeat","trace":[{"path":"p","verb":"set"}],
+                    "overwrite":{"p":{"x":3}},"redactedPaths":[mask]}
+            ]));
+            for count in [2, 3] {
+                let answer = trace.last_writer(&["p", "x"], count).unwrap();
+                assert_eq!(
+                    answer.writer.unwrap().index,
+                    1,
+                    "mask={mask:?}, count={count}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn numbers_are_never_reinterpreted_as_objects() {
+    let source=br#"{"initialState":{"ratio":1.25,"literal":{"$serde_json::private::Number":"1.25"}},"commitLog":[]}"#;
+    let snapshot = Trace::from_slice(source).unwrap().state_after(0).unwrap();
+    assert_eq!(snapshot.state["ratio"].as_f64(), Some(1.25));
+    assert_eq!(
+        snapshot.state["literal"]["$serde_json::private::Number"],
+        "1.25"
+    );
 }

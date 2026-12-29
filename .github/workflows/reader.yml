@@ -59,13 +59,15 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy --offline --locked --all-targets -- -D warnings
+      - name: Test when another crate enables arbitrary precision
+        run: cargo test --offline --locked --features serde_json/arbitrary_precision --test reader
       - name: Run native tests in both configurations
         shell: bash
         run: |
           set -euo pipefail
           for config in debug release; do
-            flags=()
+            flags=(--locked --offline)
             if [[ "$config" == release ]]; then flags+=(--release); fi
-            cargo test --locked --offline "${flags[@]}" -- --nocapture 2>&1 | tee "$RUNNER_TEMP/$config.log"
+            cargo test "${flags[@]}" -- --nocapture 2>&1 | tee "$RUNNER_TEMP/$config.log"
             grep -F 'Verified 36 chart comparisons, 895 state checks and 40 writer queries' "$RUNNER_TEMP/$config.log"
           done

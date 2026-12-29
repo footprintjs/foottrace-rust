@@ -23,6 +23,24 @@ fn apply(state: &mut Value, row: &Row, data: Option<&Value>) {
 }
 
 impl Commit {
+    // Project just the queried subtree. A masked parent hides it entirely.
+    // Only compare public values when selecting a row inside a commit.
+    fn visible(&self, state: &Value, q: &str) -> Option<Value> {
+        let mut value = paths::get(state, q)?.clone();
+        for mask in &self.masks {
+            if paths::inside(q, mask).is_some() {
+                return None;
+            }
+            if q == mask || (paths::inside(mask, q).is_some() && !value.is_object()) {
+                return Some(Value::String("REDACTED".into()));
+            }
+            if let Some(suffix) = paths::inside(mask, q) {
+                paths::mask(&mut value, suffix);
+            }
+        }
+        Some(value)
+    }
+
     fn replay<'a>(
         &'a self,
         state: &mut Value,
@@ -32,30 +50,40 @@ impl Commit {
     ) {
         // A row on the key or below it is direct evidence. A row above
         // the key counts only if its value changes across the entire commit.
+        let family = query.filter(|q| {
+            self.rows
+                .iter()
+                .any(|row| paths::inside(q, &row.path).is_some())
+        });
+        let first = family.and_then(|q| paths::get(state, q)).cloned();
+        let mut previous = first.clone();
         let mut direct = None;
         let mut changed = None;
-        let mut first = None;
         for row in &self.rows {
-            let ancestor = query.filter(|q| paths::inside(q, &row.path).is_some());
-            let before = ancestor.and_then(|q| paths::get(state, q)).cloned();
             apply(state, row, self.payload(row));
-            if let Some(q) = ancestor {
-                if paths::get(state, q) != before.as_ref() {
-                    changed = Some(row);
-                }
-                first.get_or_insert((q, before));
-            } else if query.is_some_and(|q| q == row.path || paths::inside(&row.path, q).is_some())
-            {
+            let Some(q) = query else {
+                continue;
+            };
+            if q == row.path || paths::inside(&row.path, q).is_some() {
                 direct = Some(row);
                 changed = None;
+                if family.is_some() {
+                    previous = self.visible(state, q);
+                }
+            } else if paths::inside(q, &row.path).is_some() {
+                let visible = self.visible(state, q);
+                if visible != previous {
+                    changed = Some(row);
+                }
+                previous = visible;
             }
         }
         // Do this last so overlapping rows in one commit cannot undo a mask.
         for path in &self.masks {
             paths::mask(state, path);
         }
-        if let Some((q, before)) = first
-            && paths::get(state, q) == before.as_ref()
+        if let Some(q) = family
+            && paths::get(state, q) == first.as_ref()
         {
             changed = None;
         }

@@ -58,7 +58,7 @@ Use one `Trace` per scope. Open a child’s record separately. The reader decode
 | What does a position count? | `state_after(n)` includes the first n entries in recorded order. Empty and unreadable entries count. Indices in `Write` and `Gap` start at zero. A count past the end is an error. |
 | How do I address fields? | Pass `&["user", "name"]` for a nested field or `&["user.name"]` for the literal key. The wire separator is U+001F. Empty keys are allowed. |
 | What happens to bad commits? | A damaged commit is skipped as a whole. Both queries return `skipped` with its index and reason. Replay continues from the prior known state. |
-| What does the writer mean? | The last recorded operation affecting that key in the visible prefix. It can be a deletion, a write below the key or a parent replacement. A direct write counts even if the value stays the same. A parent write counts only if the child changes across the complete commit. A gap clears the previous writer until another relevant write occurs. |
+| What does the writer mean? | The last recorded operation affecting that key in the visible prefix. It can be a deletion, a write below the key or a parent replacement. A direct write counts even if the value stays the same. A parent write counts only if the visible child changes across the complete commit. Masked data cannot establish whether the underlying value changed. A gap clears the previous writer until another relevant write occurs. |
 
 Use `snapshot.state.get("key")` to distinguish missing (`None`) from explicit JSON null (`Some(Value::Null)`). A `set` without payload produces a gap. This reader consumes explicit delta records. It does not guess whether a missing value in a legacy JavaScript log meant deletion.
 
