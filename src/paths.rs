@@ -1,0 +1,92 @@
+//! Foottrace paths address object keys. Dots and empty keys are ordinary data.
+use crate::strict::MAX_DEPTH;
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+
+pub const SEP: char = '\u{1f}';
+
+pub fn supported(path: &str) -> bool {
+    path.split(SEP).take(MAX_DEPTH + 1).count() <= MAX_DEPTH
+}
+
+pub fn get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split(SEP).try_fold(root, |node, key| node.get(key))
+}
+
+/// The relative path if the descendant is strictly inside the parent.
+pub fn inside<'a>(descendant: &'a str, parent: &str) -> Option<&'a str> {
+    descendant.strip_prefix(parent)?.strip_prefix(SEP)
+}
+
+pub fn target<'a>(mut root: &'a mut Value, path: &str) -> &'a mut Value {
+    for key in path.split(SEP) {
+        if !root.is_object() {
+            *root = Value::Object(Map::new());
+        }
+        root = &mut root[key];
+    }
+    root
+}
+
+pub fn delete(mut root: &mut Value, path: &str) {
+    let mut keys = path.split(SEP).peekable();
+    while let Some(key) = keys.next() {
+        if keys.peek().is_none() {
+            if let Some(object) = root.as_object_mut() {
+                object.remove(key);
+            }
+            return;
+        }
+        let Some(child) = root.get_mut(key) else {
+            return;
+        };
+        root = child;
+    }
+}
+
+/// A mask must never expose the original value. If a malformed path crosses
+/// a scalar or array, hide the whole obstructing value. Missing keys stay absent.
+pub fn mask(mut root: &mut Value, path: &str) {
+    for key in path.split(SEP) {
+        if !root.is_object() {
+            break;
+        }
+        let Some(child) = root.get_mut(key) else {
+            return;
+        };
+        root = child;
+    }
+    *root = Value::String("REDACTED".into());
+}
+
+pub fn merge(dest: &mut Value, patch: &Value) {
+    match patch {
+        Value::Object(fields) => {
+            if !dest.is_object() {
+                let mut object = Map::new();
+                if let Value::Array(items) = dest {
+                    for (index, value) in items.drain(..).enumerate() {
+                        object.insert(index.to_string(), value);
+                    }
+                }
+                *dest = Value::Object(object);
+            }
+            for (key, child) in fields {
+                merge(&mut dest[key], child);
+            }
+        }
+        Value::Array(added) if dest.is_array() && !added.is_empty() => {
+            // Objects and arrays are distinct occurrences, even if structurally equal.
+            let mut seen = HashSet::new();
+            let prior = dest.as_array().into_iter().flatten();
+            let mut result = Vec::new();
+            for value in prior.chain(added) {
+                if value.is_array() || value.is_object() || seen.insert(value) {
+                    result.push(value.clone());
+                }
+            }
+            *dest = Value::Array(result);
+        }
+        _ => *dest = patch.clone(),
+    }
+}
