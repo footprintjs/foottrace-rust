@@ -13,7 +13,10 @@ fn index(key: &str) -> Option<usize> {
     if key.is_empty() || key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
         return None;
     }
-    key.parse().ok()
+    // A Rust collection and a Swift Int index both need a signed offset.
+    key.parse::<usize>()
+        .ok()
+        .filter(|&i| i <= isize::MAX as usize)
 }
 
 pub fn top(path: &str) -> &str {

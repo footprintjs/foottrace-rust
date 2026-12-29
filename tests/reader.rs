@@ -410,3 +410,24 @@ fn dense_indices_and_unrepresentable_holes() {
     );
     assert!(trace.last_writer(&["a", "1"], 8).unwrap().writer.is_none());
 }
+
+#[test]
+fn array_positions_must_fit_a_native_signed_offset() {
+    // A representable absent element makes deletion a no-op. An offset
+    // that cannot address a collection is an invalid path on both platforms.
+    let trace = log(json!([
+        set("list","a",json!({"a":[1]})),
+        {"runtimeStageId":"absent","trace":[{"path":"a\u{1f}2","verb":"delete"}]},
+        {"runtimeStageId":"impossible","trace":[{"path":"a\u{1f}9223372036854775808","verb":"delete"}]}
+    ]));
+    let point = trace.state_after(3).unwrap();
+    assert_eq!(point.state, json!({"a":[1]}));
+    assert_eq!(
+        point
+            .skipped
+            .iter()
+            .map(|gap| gap.index)
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+}
