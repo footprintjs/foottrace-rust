@@ -354,3 +354,59 @@ fn numbers_are_never_reinterpreted_as_objects() {
         "1.25"
     );
 }
+
+#[test]
+fn overlap_always_hides_the_subtree() {
+    for masks in [json!(["p", "p\u{1f}x"]), json!(["p\u{1f}x", "p"])] {
+        for value in [json!({}), json!({"x":"REDACTED"}), json!({"x":1})] {
+            let trace = log(json!([
+                set("seed","p",json!({"p":{"x":"REDACTED"}})),
+                {"runtimeStageId":"hide","trace":[{"path":"p","verb":"set"},{"path":"p","verb":"merge"}],
+                 "overwrite":{"p":value},"updates":{"p":{"x":1}},"redactedPaths":masks}
+            ]));
+            assert_eq!(trace.state_after(2).unwrap().state, json!({"p":"REDACTED"}));
+            let writer = trace.last_writer(&["p", "x"], 2).unwrap().writer.unwrap();
+            assert_eq!((writer.index, writer.verb), (1, Verb::Set));
+        }
+    }
+}
+
+#[test]
+fn dense_indices_and_unrepresentable_holes() {
+    let trace = log(json!([
+        set("numbers","a",json!({"a":[1,2]})),
+        set("update","a\u{1f}1",json!({"a":{"1":3}})),
+        set("extend","a\u{1f}2",json!({"a":[0,0,4]})),
+        {"runtimeStageId":"skip","trace":[{"path":"n","verb":"set"},{"path":"a\u{1f}0","verb":"delete"}],"overwrite":{"n":1}},
+        set("sparse","a\u{1f}8",json!({"a":{"8":4}})),
+        set("named","a\u{1f}other",json!({"a":{"other":42}})),
+        set("nested","b",json!({"b":[{"item":[3]}]})),
+        {"runtimeStageId":"extend-inner","trace":[{"path":"b\u{1f}0\u{1f}item","verb":"append"}],"overwrite":{"b":{"0":{"item":[7]}}}}
+    ]));
+    assert_eq!(trace.state_after(2).unwrap().state, json!({"a":[1,3]}));
+    assert_eq!(
+        trace
+            .last_writer(&["a", "1"], 1)
+            .unwrap()
+            .writer
+            .unwrap()
+            .index,
+        0
+    );
+    assert_eq!(
+        trace
+            .last_writer(&["a", "1"], 2)
+            .unwrap()
+            .writer
+            .unwrap()
+            .index,
+        1
+    );
+    let end = trace.state_after(8).unwrap();
+    assert_eq!(end.state, json!({"a":[1,3,4],"b":[{"item":[3,7]}]}));
+    assert_eq!(
+        end.skipped.iter().map(|g| g.index).collect::<Vec<_>>(),
+        vec![3, 4, 5]
+    );
+    assert!(trace.last_writer(&["a", "1"], 8).unwrap().writer.is_none());
+}

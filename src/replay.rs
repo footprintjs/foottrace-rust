@@ -1,15 +1,15 @@
 //! A shared, ordered fold for snapshots and last-writer queries.
 use crate::commit::{Commit, Row};
-use crate::{Basis, Error, Gap, Snapshot, Trace, Verb, Write, paths};
+use crate::{Basis, Error, Gap, GapReason, Snapshot, Trace, Verb, Write, paths};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
-fn apply(state: &mut Value, row: &Row, data: Option<&Value>) {
+fn apply(state: &mut Value, row: &Row, data: Option<&Value>) -> Option<()> {
     let Some(data) = data else {
         // Commit::parse guarantees that only deletes lack a payload.
         return paths::delete(state, &row.path);
     };
-    let dest = paths::target(state, &row.path);
+    let dest = paths::target(state, &row.path)?;
     match row.verb {
         Verb::Set => *dest = data.clone(),
         Verb::Merge => paths::merge(dest, data),
@@ -20,25 +20,28 @@ fn apply(state: &mut Value, row: &Row, data: Option<&Value>) {
         },
         Verb::Delete => unreachable!("deletes never carry payloads"),
     }
+    Some(())
 }
 
 impl Commit {
-    // Project just the queried subtree. A masked parent hides it entirely.
-    // Only compare public values when selecting a row inside a commit.
+    // Apply every relevant mask to the same projection, then read the
+    // child. A broader mask always wins, regardless of the producer's order.
     fn visible(&self, state: &Value, q: &str) -> Option<Value> {
-        let mut value = paths::get(state, q)?.clone();
-        for mask in &self.masks {
-            if paths::inside(q, mask).is_some() {
-                return None;
-            }
-            if q == mask || (paths::inside(mask, q).is_some() && !value.is_object()) {
-                return Some(Value::String("REDACTED".into()));
-            }
-            if let Some(suffix) = paths::inside(mask, q) {
-                paths::mask(&mut value, suffix);
-            }
+        let key = paths::top(q);
+        let mut masks = self
+            .masks
+            .iter()
+            .filter(|m| paths::top(m) == key)
+            .peekable();
+        if masks.peek().is_none() {
+            return paths::get(state, q).cloned();
         }
-        Some(value)
+        let mut projected = Value::Object(Map::new());
+        projected[key] = state.get(key)?.clone();
+        for path in masks {
+            paths::mask(&mut projected, path);
+        }
+        paths::get(&projected, q).cloned()
     }
 
     fn replay<'a>(
@@ -47,7 +50,16 @@ impl Commit {
         query: Option<&str>,
         index: usize,
         writer: &mut Option<Write<'a>>,
-    ) {
+    ) -> Result<(), GapReason> {
+        // Nested paths can enter an array. Save only affected top-level
+        // values so that an unsupported index cannot leave a partial commit.
+        let mut undo = std::collections::HashMap::new();
+        if self.rows.iter().any(|row| row.path.contains(paths::SEP)) {
+            for row in &self.rows {
+                let key = paths::top(&row.path);
+                undo.entry(key).or_insert_with(|| state.get(key).cloned());
+            }
+        }
         // A row on the key or below it is direct evidence. A row above
         // the key counts only if its value changes across the entire commit.
         let family = query.filter(|q| {
@@ -59,8 +71,17 @@ impl Commit {
         let mut previous = first.clone();
         let mut direct = None;
         let mut changed = None;
-        for row in &self.rows {
-            apply(state, row, self.payload(row));
+        for (position, row) in self.rows.iter().enumerate() {
+            if apply(state, row, self.payload(row)).is_none() {
+                for (key, old) in undo {
+                    if let Some(value) = old {
+                        state[key] = value;
+                    } else if let Some(fields) = state.as_object_mut() {
+                        fields.remove(key);
+                    }
+                }
+                return Err(GapReason::InvalidPath { row: position });
+            }
             let Some(q) = query else {
                 continue;
             };
@@ -95,6 +116,7 @@ impl Commit {
                 path: &row.path,
             });
         }
+        Ok(())
     }
 }
 
@@ -121,9 +143,12 @@ impl Trace {
         let mut seen = HashSet::new();
         let mut writer = None;
         for (index, entry) in prefix.iter().enumerate() {
-            match entry {
+            let result = entry.as_ref().map_err(|e| *e).and_then(|commit| {
+                commit.replay(&mut snapshot.state, query, index, &mut writer)?;
+                Ok(commit)
+            });
+            match result {
                 Ok(commit) => {
-                    commit.replay(&mut snapshot.state, query, index, &mut writer);
                     for path in &commit.masks {
                         if seen.insert(path.as_str()) {
                             snapshot.redacted_paths.push(path.clone());
@@ -132,10 +157,7 @@ impl Trace {
                 }
                 Err(reason) => {
                     // The missing operation may have written this path.
-                    snapshot.skipped.push(Gap {
-                        index,
-                        reason: *reason,
-                    });
+                    snapshot.skipped.push(Gap { index, reason });
                     writer = None;
                 }
             }

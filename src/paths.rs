@@ -1,4 +1,4 @@
-//! Foottrace paths address object keys. Dots and empty keys are ordinary data.
+//! Foottrace paths address object keys and dense array indices. Dots and empty keys are ordinary data.
 use crate::strict::MAX_DEPTH;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -9,8 +9,22 @@ pub fn supported(path: &str) -> bool {
     path.split(SEP).take(MAX_DEPTH + 1).count() <= MAX_DEPTH
 }
 
+fn index(key: &str) -> Option<usize> {
+    if key.is_empty() || key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+        return None;
+    }
+    key.parse().ok()
+}
+
+pub fn top(path: &str) -> &str {
+    path.split_once(SEP).map_or(path, |(first, _)| first)
+}
+
 pub fn get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
-    path.split(SEP).try_fold(root, |node, key| node.get(key))
+    path.split(SEP).try_fold(root, |node, key| match node {
+        Value::Array(items) => items.get(index(key)?),
+        _ => node.get(key),
+    })
 }
 
 /// The relative path if the descendant is strictly inside the parent.
@@ -18,30 +32,54 @@ pub fn inside<'a>(descendant: &'a str, parent: &str) -> Option<&'a str> {
     descendant.strip_prefix(parent)?.strip_prefix(SEP)
 }
 
-pub fn target<'a>(mut root: &'a mut Value, path: &str) -> &'a mut Value {
+// Only dense arrays have a JSON representation. Never turn a hole into null.
+pub fn target<'a>(mut root: &'a mut Value, path: &str) -> Option<&'a mut Value> {
     for key in path.split(SEP) {
-        if !root.is_object() {
-            *root = Value::Object(Map::new());
-        }
-        root = &mut root[key];
+        root = match root {
+            Value::Array(items) => {
+                let i = index(key)?;
+                if i == items.len() {
+                    items.push(Value::Null);
+                }
+                items.get_mut(i)?
+            }
+            other => {
+                if !other.is_object() {
+                    *other = Value::Object(Map::new());
+                }
+                &mut other[key]
+            }
+        };
     }
-    root
+    Some(root)
 }
 
-pub fn delete(mut root: &mut Value, path: &str) {
+pub fn delete(mut root: &mut Value, path: &str) -> Option<()> {
     let mut keys = path.split(SEP).peekable();
     while let Some(key) = keys.next() {
-        if keys.peek().is_none() {
-            if let Some(object) = root.as_object_mut() {
-                object.remove(key);
+        let child = match root {
+            Value::Array(items) => {
+                let i = index(key)?;
+                if keys.peek().is_none() {
+                    return (i >= items.len()).then_some(());
+                }
+                items.get_mut(i)
             }
-            return;
-        }
-        let Some(child) = root.get_mut(key) else {
-            return;
+            Value::Object(fields) => {
+                if keys.peek().is_none() {
+                    fields.remove(key);
+                    return Some(());
+                }
+                fields.get_mut(key)
+            }
+            _ => None,
         };
-        root = child;
+        let Some(next) = child else {
+            return Some(());
+        };
+        root = next;
     }
+    Some(())
 }
 
 /// A mask must never expose the original value. If a malformed path crosses
