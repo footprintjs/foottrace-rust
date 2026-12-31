@@ -42,6 +42,23 @@ pub fn inside<'a>(descendant: &'a str, parent: &str) -> Option<&'a str> {
     descendant.strip_prefix(parent)?.strip_prefix(SEP)
 }
 
+/// Does this merge necessarily erase a missing descendant's contribution?
+/// An omitted object field survives. A nonempty list can keep prior items
+/// through a union, so its recorded positions cannot prove a replacement.
+pub fn merge_replaces(mut delta: &Value, relative: &str) -> bool {
+    for key in relative.split(SEP) {
+        match delta {
+            Value::Object(fields) => match fields.get(key) {
+                Some(child) => delta = child,
+                None => return false,
+            },
+            Value::Array(items) => return items.is_empty() || index(key).is_none(),
+            _ => return true,
+        }
+    }
+    false
+}
+
 // Only dense arrays have a JSON representation. Never turn a hole into null.
 pub fn target<'a>(mut root: &'a mut Value, path: &str) -> Option<&'a mut Value> {
     for key in path.split(SEP) {

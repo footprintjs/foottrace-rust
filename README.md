@@ -64,6 +64,10 @@ Use `snapshot.state.get("key")` to distinguish missing (`None`) from explicit JS
 
 **Migration:** Older readers could skip a commit that wrote a child and then replaced its parent. The record stores one final overwrite tree per commit. A later `set` or `delete` of a parent supersedes an earlier `set` or `append` beneath it. The earlier row still counts as write and read evidence. Replay uses the replacement for state. For example, writing `a.x` and then setting `a` to `{}` leaves an empty object. A missing value without such a replacement still causes a gap.
 
+Merges share a separate `updates` tree. An earlier child merge can lose its stored value when a later parent merge replaces that branch with a scalar, null or an empty list. A nonempty list replaces named fields but can retain indexed items through a union. An omitted object field can also survive. Replay skips the whole commit when it cannot prove that the later merge erased the missing value. A present child value still applies in order.
+
+List writes require consecutive decimal indices without leading zeros. Object fields can still be named `01` or `note`. An append needs a list tail unless a declared mask covers its value. A bad path or tail leaves the entire step unapplied.
+
 ## What could the stage have read?
 
 These two queries are available in the development checkout. They are absent from the v0.1.0 tag above.

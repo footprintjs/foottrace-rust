@@ -18,19 +18,29 @@ pub struct Row {
     pub superseded: bool,
 }
 
-// A commit stores one final overwrite tree. An earlier child may have
-// lost its slot entirely, or its slot may now belong to the parent.
-// Borrow paths for this parse only. Repeated keys keep their last position.
-fn replacements(entries: &[Value]) -> HashMap<&str, usize> {
+// A commit stores a single overwrite tree and a single merge tree.
+// Borrow paths for this parse only. Index each tree only when needed.
+fn last_positions<'a>(entries: &'a [Value], verbs: &[&str]) -> HashMap<&'a str, usize> {
     let mut latest = HashMap::new();
     for (i, row) in entries.iter().enumerate() {
-        if matches!(row.get("verb").and_then(Value::as_str), Some("set" | "delete"))
+        if let Some(verb) = row.get("verb").and_then(Value::as_str)
+            && verbs.contains(&verb)
             && let Some(path) = row.get("path").and_then(Value::as_str)
         {
             latest.insert(path, i);
         }
     }
     latest
+}
+
+fn merge_covered(path: &str, row: usize, updates: &Value, merges: &HashMap<&str, usize>) -> bool {
+    path.match_indices(paths::SEP).any(|(end, _)| {
+        let parent = &path[..end];
+        let relative = &path[end + paths::SEP.len_utf8()..];
+        merges.get(parent).is_some_and(|&position| position > row)
+            && paths::get(updates, parent)
+                .is_some_and(|delta| paths::merge_replaces(delta, relative))
+    })
 }
 
 fn object(
@@ -83,6 +93,7 @@ impl Commit {
             rows: Vec::with_capacity(entries.len()),
         };
         let mut parents = None;
+        let mut merges = None;
         for (row, entry) in entries.iter().enumerate() {
             if let Some(keys) = entry.get("readKeys").and_then(Value::as_array) {
                 commit
@@ -107,16 +118,33 @@ impl Commit {
                 && matches!(verb, Verb::Set | Verb::Append)
                 && path.match_indices(paths::SEP).any(|(end, _)| {
                     parents
-                        .get_or_insert_with(|| replacements(&entries))
+                        .get_or_insert_with(|| last_positions(&entries, &["set", "delete"]))
                         .get(&path[..end])
                         .is_some_and(|&position| position > row)
                 });
-            let operation = Row {
+            let mut operation = Row {
                 path: path.into(),
                 verb,
                 superseded,
             };
-            if verb != Verb::Delete && !superseded {
+            // A present merge delta must still be applied. Only a missing
+            // one can have been erased by a later replacing ancestor.
+            if verb == Verb::Merge {
+                if commit.payload(&operation).is_none() {
+                    if row + 1 == entries.len()
+                        || !path.contains(paths::SEP)
+                        || !merge_covered(
+                            path,
+                            row,
+                            &commit.updates,
+                            merges.get_or_insert_with(|| last_positions(&entries, &["merge"])),
+                        )
+                    {
+                        return Err(GapReason::MissingPayload { row });
+                    }
+                    operation.superseded = true;
+                }
+            } else if verb != Verb::Delete && !superseded {
                 let data = commit
                     .payload(&operation)
                     .ok_or(GapReason::MissingPayload { row })?;
