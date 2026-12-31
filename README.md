@@ -2,10 +2,10 @@
 
 Open a saved flowchart and inspect it one commit at a time. This crate reads JSON in memory and never runs a stage. It depends on Serde and serde_json. Applications can use it without a JavaScript runtime, a FootPrint engine or a database.
 
-This is an early, read-only library for Rust 1.88 and later. Registry publication is disabled. To try a checkout of this branch from a neighboring Cargo project, add the local path under `[dependencies]`.
+This is an early, read-only library for Rust 1.88 and later. Registry publication is disabled. Add the GitHub release under `[dependencies]` in Cargo.toml.
 
 ```toml
-foottrace = { path = "../foottrace-rust" }
+foottrace = { git = "https://github.com/footprintjs/foottrace-rust", tag = "v0.1.0" }
 ```
 
 ## Who changed the quantity?
