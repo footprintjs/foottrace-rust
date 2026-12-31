@@ -37,6 +37,45 @@ pub fn get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     })
 }
 
+// A JS clear drops only the last object field. An array must still
+// contain its slot, serialized as null. Missing parents prove nothing.
+pub fn clear_operand(patch: &Value, path: &str) -> bool {
+    if path
+        .split(SEP)
+        .any(|k| matches!(k, "__proto__" | "prototype" | "constructor"))
+    {
+        return false;
+    }
+    let (parent, name) = match path.rsplit_once(SEP) {
+        Some((prefix, name)) => (get(patch, prefix), name),
+        None => (Some(patch), path),
+    };
+    match parent {
+        Some(Value::Object(fields)) => !fields.contains_key(name),
+        Some(Value::Array(items)) => index(name)
+            .and_then(|i| items.get(i))
+            .is_some_and(Value::is_null),
+        _ => false,
+    }
+}
+
+// A set creates the enclosing containers, even when its JSON field is
+// omitted. Clearing a list item retains its position and never makes holes.
+pub fn clear(state: &mut Value, path: &str) -> Option<()> {
+    let (parent, name) = match path.rsplit_once(SEP) {
+        Some((prefix, name)) => (target(state, prefix)?, name),
+        None => (state, path),
+    };
+    if parent.is_array() {
+        *target(parent, name)? = Value::Null;
+    } else if let Some(fields) = parent.as_object_mut() {
+        fields.remove(name);
+    } else {
+        *parent = Value::Object(Map::new());
+    }
+    Some(())
+}
+
 /// The relative path if the descendant is strictly inside the parent.
 pub fn inside<'a>(descendant: &'a str, parent: &str) -> Option<&'a str> {
     descendant.strip_prefix(parent)?.strip_prefix(SEP)

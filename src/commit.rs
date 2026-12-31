@@ -16,6 +16,7 @@ pub struct Row {
     pub path: String,
     pub verb: Verb,
     pub superseded: bool,
+    pub cleared: bool,
 }
 
 // A commit stores a single overwrite tree and a single merge tree.
@@ -122,10 +123,20 @@ impl Commit {
                         .get(&path[..end])
                         .is_some_and(|&position| position > row)
                 });
+            let cleared = match entry.get("cleared") {
+                None => false,
+                Some(Value::Bool(true))
+                    if verb == Verb::Set && paths::clear_operand(&commit.overwrite, path) =>
+                {
+                    true
+                }
+                _ => return Err(GapReason::InvalidOverwrite),
+            };
             let mut operation = Row {
                 path: path.into(),
                 verb,
                 superseded,
+                cleared,
             };
             // A present merge delta must still be applied. Only a missing
             // one can have been erased by a later replacing ancestor.
@@ -144,7 +155,7 @@ impl Commit {
                     }
                     operation.superseded = true;
                 }
-            } else if verb != Verb::Delete && !superseded {
+            } else if verb != Verb::Delete && !superseded && !cleared {
                 let data = commit
                     .payload(&operation)
                     .ok_or(GapReason::MissingPayload { row })?;
