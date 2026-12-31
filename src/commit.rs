@@ -6,6 +6,7 @@ pub struct Commit {
     pub stage: String,
     pub rows: Vec<Row>,
     pub masks: Vec<String>,
+    pub reads: Vec<String>,
     overwrite: Value,
     updates: Value,
 }
@@ -44,8 +45,10 @@ fn masks(field: Option<Value>) -> Result<Vec<String>, GapReason> {
 }
 
 impl Commit {
-    pub fn parse(value: Value) -> Result<Self, GapReason> {
-        let Value::Object(mut fields) = value else {
+    // Move out the replay data. Leave stageId, idx and phase in the
+    // original envelope for the subsequent same-scope evidence join.
+    pub fn parse(value: &mut Value) -> Result<Self, GapReason> {
+        let Value::Object(fields) = value else {
             return Err(GapReason::InvalidBundle);
         };
         let Some(Value::String(stage)) = fields.remove("runtimeStageId") else {
@@ -56,12 +59,18 @@ impl Commit {
         };
         let mut commit = Self {
             stage,
-            overwrite: object(&mut fields, "overwrite", GapReason::InvalidOverwrite)?,
-            updates: object(&mut fields, "updates", GapReason::InvalidUpdates)?,
+            overwrite: object(fields, "overwrite", GapReason::InvalidOverwrite)?,
+            updates: object(fields, "updates", GapReason::InvalidUpdates)?,
             masks: masks(fields.remove("redactedPaths"))?,
+            reads: Vec::new(),
             rows: Vec::with_capacity(entries.len()),
         };
         for (row, entry) in entries.into_iter().enumerate() {
+            if let Some(keys) = entry.get("readKeys").and_then(Value::as_array) {
+                commit
+                    .reads
+                    .extend(keys.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
             let verb = match entry.get("verb").and_then(Value::as_str) {
                 Some("set") => Verb::Set,
                 Some("merge") => Verb::Merge,

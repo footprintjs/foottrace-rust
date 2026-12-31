@@ -29,10 +29,16 @@
 mod commit;
 mod paths;
 mod replay;
+mod sources;
+mod stages;
 mod strict;
 mod types;
+mod unchanged;
+mod windows;
 
+pub use sources::{InitialPresence, ReadGap, ReadSources};
 pub use types::{Attribution, Basis, Error, Gap, GapReason, Snapshot, Verb, Write};
+pub use unchanged::{RetainedWrite, UnchangedWrites, WriteGap, WriteGapReason};
 
 use commit::Commit;
 use serde_json::Value;
@@ -42,6 +48,8 @@ use std::fmt;
 pub struct Trace {
     initial: Option<Value>,
     commits: Vec<Result<Commit, GapReason>>,
+    windows: Vec<windows::Window>,
+    stages: stages::Stages,
 }
 
 impl Trace {
@@ -51,15 +59,22 @@ impl Trace {
         let Value::Object(mut root) = strict::decode(bytes)? else {
             return Err(Error::InvalidRecord);
         };
-        let Some(Value::Array(log)) = root.remove("commitLog") else {
+        let Some(Value::Array(mut log)) = root.remove("commitLog") else {
             return Err(Error::InvalidRecord);
         };
         let initial = root.remove("initialState");
         if initial.as_ref().is_some_and(|value| !value.is_object()) {
             return Err(Error::InvalidRecord);
         }
-        let commits = log.into_iter().map(Commit::parse).collect();
-        Ok(Self { initial, commits })
+        let windows = windows::place(&log);
+        let commits: Vec<_> = log.iter_mut().map(Commit::parse).collect();
+        let stages = stages::join(&root, &log, &commits);
+        Ok(Self {
+            initial,
+            commits,
+            windows,
+            stages,
+        })
     }
 
     /// Number of visible commits, including empty and skipped positions.
@@ -79,13 +94,7 @@ impl Trace {
     /// A write affecting a value does not necessarily supply all of it or
     /// establish what a concurrent stage read.
     pub fn last_writer(&self, path: &[&str], after: usize) -> Result<Attribution<'_>, Error> {
-        if path.is_empty()
-            || path.len() > strict::MAX_DEPTH
-            || path.iter().any(|key| key.contains(paths::SEP))
-        {
-            return Err(Error::InvalidPath);
-        }
-        let query = path.join("\u{1f}");
+        let query = paths::encode(path)?;
         let (snapshot, writer) = self.replay(after, Some(&query))?;
         Ok(Attribution {
             writer,
