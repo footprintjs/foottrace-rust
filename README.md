@@ -60,7 +60,9 @@ Use one `Trace` per scope. Open a child’s record separately. The reader decode
 | What happens to bad commits? | A damaged commit is skipped as a whole. Snapshots and last-writer queries return `skipped` with its index and reason. Replay continues from the prior known state. |
 | What does the writer mean? | The last recorded operation affecting that key in the visible prefix. It can be a deletion, a write below the key or a parent replacement. A direct write counts even if the value stays the same. A parent write counts only if the visible child changes across the complete commit. Masked data cannot establish whether the underlying value changed. A gap clears the previous writer until another relevant write occurs. |
 
-Use `snapshot.state.get("key")` to distinguish missing (`None`) from explicit JSON null (`Some(Value::Null)`). A `set` without payload produces a gap. This reader consumes explicit delta records. It does not guess whether a missing value in a legacy JavaScript log meant deletion.
+Use `snapshot.state.get("key")` to distinguish missing (`None`) from explicit JSON null (`Some(Value::Null)`). This reader consumes explicit delta records. It does not guess whether a missing value in a legacy JavaScript log meant deletion.
+
+**Migration:** Older readers could skip a commit that wrote a child and then replaced its parent. The record stores one final overwrite tree per commit. A later `set` or `delete` of a parent supersedes an earlier `set` or `append` beneath it. The earlier row still counts as write and read evidence. Replay uses the replacement for state. For example, writing `a.x` and then setting `a` to `{}` leaves an empty object. A missing value without such a replacement still causes a gap.
 
 ## What could the stage have read?
 

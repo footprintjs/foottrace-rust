@@ -12,7 +12,7 @@ pub(crate) enum Effect<'a> {
 
 fn apply(state: &mut Value, row: &Row, data: Option<&Value>) -> Option<()> {
     let Some(data) = data else {
-        // Commit::parse guarantees that only deletes lack a payload.
+        // Of the rows applied to state, only deletes lack a payload.
         return paths::delete(state, &row.path);
     };
     let dest = paths::target(state, &row.path)?;
@@ -78,7 +78,9 @@ impl Commit {
         let mut direct = None;
         let mut changed = None;
         for (position, row) in self.rows.iter().enumerate() {
-            if apply(state, row, self.payload(row)).is_none() {
+            // A superseded row still gives direct evidence at this position.
+            // Only its state change belongs to the later parent.
+            if !row.superseded && apply(state, row, self.payload(row)).is_none() {
                 for (key, old) in undo {
                     if let Some(value) = old {
                         state[key] = value;

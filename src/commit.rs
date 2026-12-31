@@ -1,6 +1,7 @@
 //! Resolve and validate every operation before a commit can enter replay.
 use crate::{GapReason, Verb, paths};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 pub struct Commit {
     pub stage: String,
@@ -14,6 +15,22 @@ pub struct Commit {
 pub struct Row {
     pub path: String,
     pub verb: Verb,
+    pub superseded: bool,
+}
+
+// A commit stores one final overwrite tree. An earlier child may have
+// lost its slot entirely, or its slot may now belong to the parent.
+// Borrow paths for this parse only. Repeated keys keep their last position.
+fn replacements(entries: &[Value]) -> HashMap<&str, usize> {
+    let mut latest = HashMap::new();
+    for (i, row) in entries.iter().enumerate() {
+        if matches!(row.get("verb").and_then(Value::as_str), Some("set" | "delete"))
+            && let Some(path) = row.get("path").and_then(Value::as_str)
+        {
+            latest.insert(path, i);
+        }
+    }
+    latest
 }
 
 fn object(
@@ -65,7 +82,8 @@ impl Commit {
             reads: Vec::new(),
             rows: Vec::with_capacity(entries.len()),
         };
-        for (row, entry) in entries.into_iter().enumerate() {
+        let mut parents = None;
+        for (row, entry) in entries.iter().enumerate() {
             if let Some(keys) = entry.get("readKeys").and_then(Value::as_array) {
                 commit
                     .reads
@@ -83,11 +101,22 @@ impl Commit {
                 .and_then(Value::as_str)
                 .filter(|path| paths::supported(path))
                 .ok_or(GapReason::InvalidPath { row })?;
+            // Build the index only for a nested overwrite with later rows.
+            // The replacing parent must still pass its own validation.
+            let superseded = row + 1 < entries.len()
+                && matches!(verb, Verb::Set | Verb::Append)
+                && path.match_indices(paths::SEP).any(|(end, _)| {
+                    parents
+                        .get_or_insert_with(|| replacements(&entries))
+                        .get(&path[..end])
+                        .is_some_and(|&position| position > row)
+                });
             let operation = Row {
                 path: path.into(),
                 verb,
+                superseded,
             };
-            if verb != Verb::Delete {
+            if verb != Verb::Delete && !superseded {
                 let data = commit
                     .payload(&operation)
                     .ok_or(GapReason::MissingPayload { row })?;
