@@ -1,0 +1,167 @@
+//! A shared, ordered fold for snapshots and last-writer queries.
+use crate::commit::{Commit, Row};
+use crate::{Basis, Error, Gap, GapReason, Snapshot, Trace, Verb, Write, paths};
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+
+fn apply(state: &mut Value, row: &Row, data: Option<&Value>) -> Option<()> {
+    let Some(data) = data else {
+        // Commit::parse guarantees that only deletes lack a payload.
+        return paths::delete(state, &row.path);
+    };
+    let dest = paths::target(state, &row.path)?;
+    match row.verb {
+        Verb::Set => *dest = data.clone(),
+        Verb::Merge => paths::merge(dest, data),
+        Verb::Append => match (dest.as_array_mut(), data.as_array()) {
+            (Some(list), Some(tail)) => list.extend_from_slice(tail),
+            // A marked whole-value append may carry a placeholder instead of an array.
+            _ => *dest = data.clone(),
+        },
+        Verb::Delete => unreachable!("deletes never carry payloads"),
+    }
+    Some(())
+}
+
+impl Commit {
+    // Apply every relevant mask to the same projection, then read the
+    // child. A broader mask always wins, regardless of the producer's order.
+    fn visible(&self, state: &Value, q: &str) -> Option<Value> {
+        let key = paths::top(q);
+        let mut masks = self
+            .masks
+            .iter()
+            .filter(|m| paths::top(m) == key)
+            .peekable();
+        if masks.peek().is_none() {
+            return paths::get(state, q).cloned();
+        }
+        let mut projected = Value::Object(Map::new());
+        projected[key] = state.get(key)?.clone();
+        for path in masks {
+            paths::mask(&mut projected, path);
+        }
+        paths::get(&projected, q).cloned()
+    }
+
+    fn replay<'a>(
+        &'a self,
+        state: &mut Value,
+        query: Option<&str>,
+        index: usize,
+        writer: &mut Option<Write<'a>>,
+    ) -> Result<(), GapReason> {
+        // Nested paths can enter an array. Save only affected top-level
+        // values so that an unsupported index cannot leave a partial commit.
+        let mut undo = std::collections::HashMap::new();
+        if self.rows.iter().any(|row| row.path.contains(paths::SEP)) {
+            for row in &self.rows {
+                let key = paths::top(&row.path);
+                undo.entry(key).or_insert_with(|| state.get(key).cloned());
+            }
+        }
+        // A row on the key or below it is direct evidence. A row above
+        // the key counts only if its value changes across the entire commit.
+        let family = query.filter(|q| {
+            self.rows
+                .iter()
+                .any(|row| paths::inside(q, &row.path).is_some())
+        });
+        let first = family.and_then(|q| paths::get(state, q)).cloned();
+        let mut previous = first.clone();
+        let mut direct = None;
+        let mut changed = None;
+        for (position, row) in self.rows.iter().enumerate() {
+            if apply(state, row, self.payload(row)).is_none() {
+                for (key, old) in undo {
+                    if let Some(value) = old {
+                        state[key] = value;
+                    } else if let Some(fields) = state.as_object_mut() {
+                        fields.remove(key);
+                    }
+                }
+                return Err(GapReason::InvalidPath { row: position });
+            }
+            let Some(q) = query else {
+                continue;
+            };
+            if q == row.path || paths::inside(&row.path, q).is_some() {
+                direct = Some(row);
+                changed = None;
+                if family.is_some() {
+                    previous = self.visible(state, q);
+                }
+            } else if paths::inside(q, &row.path).is_some() {
+                let visible = self.visible(state, q);
+                if visible != previous {
+                    changed = Some(row);
+                }
+                previous = visible;
+            }
+        }
+        // Do this last so overlapping rows in one commit cannot undo a mask.
+        for path in &self.masks {
+            paths::mask(state, path);
+        }
+        if let Some(q) = family
+            && paths::get(state, q) == first.as_ref()
+        {
+            changed = None;
+        }
+        if let Some(row) = changed.or(direct) {
+            *writer = Some(Write {
+                index,
+                verb: row.verb,
+                runtime_stage_id: &self.stage,
+                path: &row.path,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Trace {
+    pub(crate) fn replay(
+        &self,
+        after: usize,
+        query: Option<&str>,
+    ) -> Result<(Snapshot, Option<Write<'_>>), Error> {
+        let prefix = self.commits.get(..after).ok_or(Error::OutOfBounds {
+            after,
+            available: self.commits.len(),
+        })?;
+        let (state, basis) = match &self.initial {
+            Some(base) => (base.clone(), Basis::InitialAndLog),
+            None => (Value::Object(Map::new()), Basis::LogOnly),
+        };
+        let mut snapshot = Snapshot {
+            state,
+            basis,
+            skipped: Vec::new(),
+            redacted_paths: Vec::new(),
+        };
+        let mut seen = HashSet::new();
+        let mut writer = None;
+        for (index, entry) in prefix.iter().enumerate() {
+            let result = entry.as_ref().map_err(|e| *e).and_then(|commit| {
+                commit.replay(&mut snapshot.state, query, index, &mut writer)?;
+                Ok(commit)
+            });
+            match result {
+                Ok(commit) => {
+                    for path in &commit.masks {
+                        if seen.insert(path.as_str()) {
+                            snapshot.redacted_paths.push(path.clone());
+                        }
+                    }
+                }
+                Err(reason) => {
+                    // The missing operation may have written this path.
+                    snapshot.skipped.push(Gap { index, reason });
+                    writer = None;
+                }
+            }
+        }
+        Ok((snapshot, writer))
+    }
+}

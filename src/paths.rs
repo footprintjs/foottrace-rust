@@ -1,0 +1,133 @@
+//! Foottrace paths address object keys and dense array indices. Dots and empty keys are ordinary data.
+use crate::strict::MAX_DEPTH;
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+
+pub const SEP: char = '\u{1f}';
+
+pub fn supported(path: &str) -> bool {
+    path.split(SEP).take(MAX_DEPTH + 1).count() <= MAX_DEPTH
+}
+
+fn index(key: &str) -> Option<usize> {
+    if key.is_empty() || key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+        return None;
+    }
+    // A Rust collection and a Swift Int index both need a signed offset.
+    key.parse::<usize>()
+        .ok()
+        .filter(|&i| i <= isize::MAX as usize)
+}
+
+pub fn top(path: &str) -> &str {
+    path.split_once(SEP).map_or(path, |(first, _)| first)
+}
+
+pub fn get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split(SEP).try_fold(root, |node, key| match node {
+        Value::Array(items) => items.get(index(key)?),
+        _ => node.get(key),
+    })
+}
+
+/// The relative path if the descendant is strictly inside the parent.
+pub fn inside<'a>(descendant: &'a str, parent: &str) -> Option<&'a str> {
+    descendant.strip_prefix(parent)?.strip_prefix(SEP)
+}
+
+// Only dense arrays have a JSON representation. Never turn a hole into null.
+pub fn target<'a>(mut root: &'a mut Value, path: &str) -> Option<&'a mut Value> {
+    for key in path.split(SEP) {
+        root = match root {
+            Value::Array(items) => {
+                let i = index(key)?;
+                if i == items.len() {
+                    items.push(Value::Null);
+                }
+                items.get_mut(i)?
+            }
+            other => {
+                if !other.is_object() {
+                    *other = Value::Object(Map::new());
+                }
+                &mut other[key]
+            }
+        };
+    }
+    Some(root)
+}
+
+pub fn delete(mut root: &mut Value, path: &str) -> Option<()> {
+    let mut keys = path.split(SEP).peekable();
+    while let Some(key) = keys.next() {
+        let child = match root {
+            Value::Array(items) => {
+                let i = index(key)?;
+                if keys.peek().is_none() {
+                    return (i >= items.len()).then_some(());
+                }
+                items.get_mut(i)
+            }
+            Value::Object(fields) => {
+                if keys.peek().is_none() {
+                    fields.remove(key);
+                    return Some(());
+                }
+                fields.get_mut(key)
+            }
+            _ => None,
+        };
+        let Some(next) = child else {
+            return Some(());
+        };
+        root = next;
+    }
+    Some(())
+}
+
+/// A mask must never expose the original value. If a malformed path crosses
+/// a scalar or array, hide the whole obstructing value. Missing keys stay absent.
+pub fn mask(mut root: &mut Value, path: &str) {
+    for key in path.split(SEP) {
+        if !root.is_object() {
+            break;
+        }
+        let Some(child) = root.get_mut(key) else {
+            return;
+        };
+        root = child;
+    }
+    *root = Value::String("REDACTED".into());
+}
+
+pub fn merge(dest: &mut Value, patch: &Value) {
+    match patch {
+        Value::Object(fields) => {
+            if !dest.is_object() {
+                let mut object = Map::new();
+                if let Value::Array(items) = dest {
+                    for (index, value) in items.drain(..).enumerate() {
+                        object.insert(index.to_string(), value);
+                    }
+                }
+                *dest = Value::Object(object);
+            }
+            for (key, child) in fields {
+                merge(&mut dest[key], child);
+            }
+        }
+        Value::Array(added) if dest.is_array() && !added.is_empty() => {
+            // Objects and arrays are distinct occurrences, even if structurally equal.
+            let mut seen = HashSet::new();
+            let prior = dest.as_array().into_iter().flatten();
+            let mut result = Vec::new();
+            for value in prior.chain(added) {
+                if value.is_array() || value.is_object() || seen.insert(value) {
+                    result.push(value.clone());
+                }
+            }
+            *dest = Value::Array(result);
+        }
+        _ => *dest = patch.clone(),
+    }
+}

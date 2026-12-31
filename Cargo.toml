@@ -1,0 +1,13 @@
+[package]
+name = "foottrace"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Read one Foottrace JSON record and inspect saved state and recorded writes"
+repository = "https://github.com/footprintjs/foottrace-rust"
+
+[dependencies]
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
