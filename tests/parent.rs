@@ -114,10 +114,7 @@ fn unrelated_or_non_replacing_rows_cannot_excuse_a_missing_payload() {
 
 #[test]
 fn a_damaged_parent_or_reversed_order_keeps_the_original_row_position() {
-    for (first, second, overwrite) in [
-        (CHILD, "a", json!({})),
-        ("a", CHILD, json!({"a":{}})),
-    ] {
+    for (first, second, overwrite) in [(CHILD, "a", json!({})), ("a", CHILD, json!({"a":{}}))] {
         let trace = record(
             json!({"a":1}),
             json!([{"verb":"set","path":first},{"verb":"set","path":second}]),
@@ -145,7 +142,10 @@ fn an_independent_sparse_edit_still_rolls_back_the_whole_commit() {
     );
     let snapshot = trace.state_after(1).unwrap();
     assert_eq!(snapshot.state, initial);
-    assert_eq!(snapshot.skipped[0].reason, GapReason::InvalidPath { row: 2 });
+    assert_eq!(
+        snapshot.skipped[0].reason,
+        GapReason::InvalidPath { row: 2 }
+    );
 }
 
 #[test]

@@ -59,7 +59,7 @@ fn a_parent_can_replace_a_branch_deeper_in_its_delta() {
 #[test]
 fn union_can_retain_an_index_but_an_empty_list_clears_it() {
     let child = "c\u{1f}1";
-    let initial = json!([10,20]);
+    let initial = json!([10, 20]);
     let union = merges(initial.clone(), child, json!([7]));
     let snapshot = union.state_after(1).unwrap();
     assert_eq!(snapshot.state, json!({"c":initial,"b":0}));
