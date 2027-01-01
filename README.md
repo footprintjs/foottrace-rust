@@ -5,7 +5,7 @@ Open a saved flowchart and inspect it one commit at a time. This crate reads JSO
 This is an early, read-only library for Rust 1.88 and later. Registry publication is disabled. Add the GitHub release under `[dependencies]` in Cargo.toml.
 
 ```toml
-foottrace = { git = "https://github.com/footprintjs/foottrace-rust", tag = "v0.1.0" }
+foottrace = { git = "https://github.com/footprintjs/foottrace-rust", tag = "v0.2.0" }
 ```
 
 ## Who changed the quantity?
@@ -70,7 +70,7 @@ List writes require consecutive decimal indices without leading zeros. Object fi
 
 ## What could the stage have read?
 
-These two queries are available in the development checkout. They are absent from the v0.1.0 tag above.
+Version 0.2.0 adds `read_sources` and `unchanged_writes` for inspecting saved records. Both follow the [saved-record reader contract](https://github.com/footprintjs/footprint-spec/tree/reader-v0.1.0/reader).
 
 ```rust
 let sources = trace.read_sources(&["units"], 2)?;
@@ -142,4 +142,4 @@ The native test suite includes the same JSON examples in [Rust](https://github.c
 
 The nine core charts are each represented by the fixture, FootPrintJS 17.0.1, Rust 0.2.0 and Swift 0.1.0. These 36 chart comparisons include four separate child records. The remaining scenarios check replay of visible history. Execution policy belongs to the engines. Of the optional positions, 150 came solely from TypeScript Foottrace 4.6.3. Tests also ask 40 last-writer questions.
 
-Two deliberately inconsistent records exercise stricter behavior than the TypeScript reference. A missing set payload produces a gap. A value marked as redacted is masked even when the producer left its original payload in place. Review [the record contract](https://github.com/footprintjs/foottrace/blob/0d50d8c394cb17dd9d6aef7cc8737e3ff2e57bd4/docs/guides/record-contract.md) before writing your own records.
+Two deliberately inconsistent records exercise stricter behavior than the historical TypeScript reference in Foottrace 4.6.3. A missing set payload produces a gap. A value marked as redacted is masked even when the producer left its original payload in place. Review [the record contract](https://github.com/footprintjs/foottrace/blob/0d50d8c394cb17dd9d6aef7cc8737e3ff2e57bd4/docs/guides/record-contract.md) before writing your own records.
