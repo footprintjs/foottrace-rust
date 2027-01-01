@@ -26,6 +26,7 @@
 //! ~~~
 #![forbid(unsafe_code)]
 
+mod clears;
 mod commit;
 mod paths;
 mod replay;
