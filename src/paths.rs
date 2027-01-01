@@ -5,6 +5,13 @@ use std::collections::HashSet;
 
 pub const SEP: char = '\u{1f}';
 
+pub fn encode(path: &[&str]) -> Result<String, crate::Error> {
+    if path.is_empty() || path.len() > MAX_DEPTH || path.iter().any(|key| key.contains(SEP)) {
+        return Err(crate::Error::InvalidPath);
+    }
+    Ok(path.join("\u{1f}"))
+}
+
 pub fn supported(path: &str) -> bool {
     path.split(SEP).take(MAX_DEPTH + 1).count() <= MAX_DEPTH
 }
@@ -30,9 +37,48 @@ pub fn get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     })
 }
 
+// A JS clear drops only the last object field. An array must still
+// contain its slot, serialized as null. Missing parents prove nothing.
+pub fn clear_operand(patch: &Value, path: &str) -> bool {
+    if path
+        .split(SEP)
+        .any(|k| matches!(k, "__proto__" | "prototype" | "constructor"))
+    {
+        return false;
+    }
+    let (parent, name) = match path.rsplit_once(SEP) {
+        Some((prefix, name)) => (get(patch, prefix), name),
+        None => (Some(patch), path),
+    };
+    match parent {
+        Some(Value::Object(fields)) => !fields.contains_key(name),
+        Some(Value::Array(items)) => index(name)
+            .and_then(|i| items.get(i))
+            .is_some_and(Value::is_null),
+        _ => false,
+    }
+}
+
 /// The relative path if the descendant is strictly inside the parent.
 pub fn inside<'a>(descendant: &'a str, parent: &str) -> Option<&'a str> {
     descendant.strip_prefix(parent)?.strip_prefix(SEP)
+}
+
+/// Does this merge necessarily erase a missing descendant's contribution?
+/// An omitted object field survives. A nonempty list can keep prior items
+/// through a union, so its recorded positions cannot prove a replacement.
+pub fn merge_replaces(mut delta: &Value, relative: &str) -> bool {
+    for key in relative.split(SEP) {
+        match delta {
+            Value::Object(fields) => match fields.get(key) {
+                Some(child) => delta = child,
+                None => return false,
+            },
+            Value::Array(items) => return items.is_empty() || index(key).is_none(),
+            _ => return true,
+        }
+    }
+    false
 }
 
 // Only dense arrays have a JSON representation. Never turn a hole into null.
@@ -86,18 +132,23 @@ pub fn delete(mut root: &mut Value, path: &str) -> Option<()> {
 }
 
 /// A mask must never expose the original value. If a malformed path crosses
-/// a scalar or array, hide the whole obstructing value. Missing keys stay absent.
-pub fn mask(mut root: &mut Value, path: &str) {
+/// a scalar or array, hide the whole obstructing value and report that broader
+/// path to read queries. Keep the producer's declared path on snapshots.
+pub fn mask<'a>(mut root: &mut Value, path: &'a str) -> &'a str {
+    let mut offset = 0usize;
     for key in path.split(SEP) {
         if !root.is_object() {
-            break;
+            *root = Value::String("REDACTED".into());
+            return &path[..offset.saturating_sub(SEP.len_utf8())];
         }
         let Some(child) = root.get_mut(key) else {
-            return;
+            return path;
         };
         root = child;
+        offset += key.len() + SEP.len_utf8();
     }
     *root = Value::String("REDACTED".into());
+    path
 }
 
 pub fn merge(dest: &mut Value, patch: &Value) {

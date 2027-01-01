@@ -1,12 +1,19 @@
-//! A shared, ordered fold for snapshots and last-writer queries.
+//! A shared, ordered fold for snapshots, last writers and read sources.
 use crate::commit::{Commit, Row};
 use crate::{Basis, Error, Gap, GapReason, Snapshot, Trace, Verb, Write, paths};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
-fn apply(state: &mut Value, row: &Row, data: Option<&Value>) -> Option<()> {
+pub(crate) enum Effect<'a> {
+    Writer(Write<'a>),
+    Redacted,
+    Gap,
+}
+
+fn apply(state: &mut Value, row: &Row, commit: &Commit) -> Option<()> {
+    let data = commit.payload(row);
     let Some(data) = data else {
-        // Commit::parse guarantees that only deletes lack a payload.
+        // Of the rows applied to state, only deletes lack a payload.
         return paths::delete(state, &row.path);
     };
     let dest = paths::target(state, &row.path)?;
@@ -49,7 +56,7 @@ impl Commit {
         state: &mut Value,
         query: Option<&str>,
         index: usize,
-        writer: &mut Option<Write<'a>>,
+        observe: &mut impl FnMut(Effect<'a>),
     ) -> Result<(), GapReason> {
         // Nested paths can enter an array. Save only affected top-level
         // values so that an unsupported index cannot leave a partial commit.
@@ -72,7 +79,9 @@ impl Commit {
         let mut direct = None;
         let mut changed = None;
         for (position, row) in self.rows.iter().enumerate() {
-            if apply(state, row, self.payload(row)).is_none() {
+            // A superseded row still gives direct evidence at this position.
+            // Only its state change belongs to the later parent.
+            if !row.superseded && apply(state, row, self).is_none() {
                 for (key, old) in undo {
                     if let Some(value) = old {
                         state[key] = value;
@@ -93,7 +102,7 @@ impl Commit {
                 }
             } else if paths::inside(q, &row.path).is_some() {
                 let visible = self.visible(state, q);
-                if visible != previous {
+                if !crate::clears::same(visible.as_ref(), previous.as_ref()) {
                     changed = Some(row);
                 }
                 previous = visible;
@@ -101,20 +110,27 @@ impl Commit {
         }
         // Do this last so overlapping rows in one commit cannot undo a mask.
         for path in &self.masks {
-            paths::mask(state, path);
+            let hidden = paths::mask(state, path);
+            if let Some(q) = query
+                && (q == hidden
+                    || paths::inside(hidden, q).is_some()
+                    || paths::inside(q, hidden).is_some())
+            {
+                observe(Effect::Redacted);
+            }
         }
         if let Some(q) = family
-            && paths::get(state, q) == first.as_ref()
+            && crate::clears::same(paths::get(state, q), first.as_ref())
         {
             changed = None;
         }
         if let Some(row) = changed.or(direct) {
-            *writer = Some(Write {
+            observe(Effect::Writer(Write {
                 index,
                 verb: row.verb,
                 runtime_stage_id: &self.stage,
                 path: &row.path,
-            });
+            }));
         }
         Ok(())
     }
@@ -126,6 +142,22 @@ impl Trace {
         after: usize,
         query: Option<&str>,
     ) -> Result<(Snapshot, Option<Write<'_>>), Error> {
+        let mut writer = None;
+        let snapshot = self.replay_with(after, query, |event| match event {
+            Effect::Writer(write) => writer = Some(write),
+            Effect::Gap => writer = None,
+            Effect::Redacted => {}
+        })?;
+        Ok((snapshot, writer))
+    }
+
+    // Report effects only after every row in a commit has succeeded.
+    pub(crate) fn replay_with<'a>(
+        &'a self,
+        after: usize,
+        query: Option<&str>,
+        mut observe: impl FnMut(Effect<'a>),
+    ) -> Result<Snapshot, Error> {
         let prefix = self.commits.get(..after).ok_or(Error::OutOfBounds {
             after,
             available: self.commits.len(),
@@ -141,14 +173,15 @@ impl Trace {
             redacted_paths: Vec::new(),
         };
         let mut seen = HashSet::new();
-        let mut writer = None;
+        let mut has_clears = false;
         for (index, entry) in prefix.iter().enumerate() {
             let result = entry.as_ref().map_err(|e| *e).and_then(|commit| {
-                commit.replay(&mut snapshot.state, query, index, &mut writer)?;
+                commit.replay(&mut snapshot.state, query, index, &mut observe)?;
                 Ok(commit)
             });
             match result {
                 Ok(commit) => {
+                    has_clears |= commit.has_clears;
                     for path in &commit.masks {
                         if seen.insert(path.as_str()) {
                             snapshot.redacted_paths.push(path.clone());
@@ -158,10 +191,13 @@ impl Trace {
                 Err(reason) => {
                     // The missing operation may have written this path.
                     snapshot.skipped.push(Gap { index, reason });
-                    writer = None;
+                    observe(Effect::Gap);
                 }
             }
         }
-        Ok((snapshot, writer))
+        if has_clears {
+            crate::clears::project(&mut snapshot.state);
+        }
+        Ok(snapshot)
     }
 }
